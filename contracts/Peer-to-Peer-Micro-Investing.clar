@@ -1,0 +1,304 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_INVALID_AMOUNT (err u101))
+(define-constant ERR_CAMPAIGN_NOT_FOUND (err u102))
+(define-constant ERR_CAMPAIGN_ENDED (err u103))
+(define-constant ERR_CAMPAIGN_ACTIVE (err u104))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u105))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u106))
+(define-constant ERR_MILESTONE_COMPLETED (err u107))
+(define-constant ERR_INVALID_MILESTONE (err u108))
+(define-constant ERR_NOT_INVESTOR (err u109))
+(define-constant ERR_ALREADY_VOTED (err u110))
+
+(define-data-var campaign-counter uint u0)
+(define-data-var milestone-counter uint u0)
+
+(define-map campaigns
+  uint
+  {
+    creator: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    target-amount: uint,
+    raised-amount: uint,
+    end-block: uint,
+    is-active: bool,
+    dividend-rate: uint,
+    repayment-blocks: uint
+  }
+)
+
+(define-map investments
+  { campaign-id: uint, investor: principal }
+  { amount: uint, timestamp: uint }
+)
+
+(define-map milestones
+  uint
+  {
+    campaign-id: uint,
+    description: (string-ascii 200),
+    required-votes: uint,
+    current-votes: uint,
+    is-completed: bool,
+    reward-percentage: uint
+  }
+)
+
+(define-map milestone-votes
+  { milestone-id: uint, voter: principal }
+  bool
+)
+
+(define-map campaign-investors
+  uint
+  (list 100 principal)
+)
+
+(define-map user-investments
+  principal
+  (list 50 uint)
+)
+
+(define-map dividend-claims
+  { campaign-id: uint, investor: principal }
+  { last-claim-block: uint, total-claimed: uint }
+)
+
+(define-public (create-campaign (title (string-ascii 100)) (description (string-ascii 500)) (target-amount uint) (duration-blocks uint) (dividend-rate uint) (repayment-blocks uint))
+  (let
+    (
+      (campaign-id (+ (var-get campaign-counter) u1))
+      (end-block (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (> target-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (> duration-blocks u0) ERR_INVALID_AMOUNT)
+    (map-set campaigns campaign-id
+      {
+        creator: tx-sender,
+        title: title,
+        description: description,
+        target-amount: target-amount,
+        raised-amount: u0,
+        end-block: end-block,
+        is-active: true,
+        dividend-rate: dividend-rate,
+        repayment-blocks: repayment-blocks
+      }
+    )
+    (var-set campaign-counter campaign-id)
+    (ok campaign-id)
+  )
+)
+
+(define-public (invest (campaign-id uint) (amount uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (current-investment (default-to { amount: u0, timestamp: u0 } (map-get? investments { campaign-id: campaign-id, investor: tx-sender })))
+      (current-investors (default-to (list) (map-get? campaign-investors campaign-id)))
+      (user-campaign-list (default-to (list) (map-get? user-investments tx-sender)))
+    )
+    (asserts! (get is-active campaign) ERR_CAMPAIGN_ENDED)
+    (asserts! (< stacks-block-height (get end-block campaign)) ERR_CAMPAIGN_ENDED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set investments { campaign-id: campaign-id, investor: tx-sender }
+      {
+        amount: (+ (get amount current-investment) amount),
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (map-set campaigns campaign-id
+      (merge campaign { raised-amount: (+ (get raised-amount campaign) amount) })
+    )
+    
+    (if (is-none (index-of current-investors tx-sender))
+      (begin
+        (map-set campaign-investors campaign-id (unwrap! (as-max-len? (append current-investors tx-sender) u100) ERR_INVALID_AMOUNT))
+        (map-set user-investments tx-sender (unwrap! (as-max-len? (append user-campaign-list campaign-id) u50) ERR_INVALID_AMOUNT))
+      )
+      true
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (create-milestone (campaign-id uint) (description (string-ascii 200)) (reward-percentage uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (milestone-id (+ (var-get milestone-counter) u1))
+      (investors (default-to (list) (map-get? campaign-investors campaign-id)))
+      (required-votes (/ (len investors) u2))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active campaign) ERR_CAMPAIGN_ENDED)
+    (asserts! (<= reward-percentage u100) ERR_INVALID_AMOUNT)
+    
+    (map-set milestones milestone-id
+      {
+        campaign-id: campaign-id,
+        description: description,
+        required-votes: (if (> required-votes u0) required-votes u1),
+        current-votes: u0,
+        is-completed: false,
+        reward-percentage: reward-percentage
+      }
+    )
+    
+    (var-set milestone-counter milestone-id)
+    (ok milestone-id)
+  )
+)
+
+(define-public (vote-milestone (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+      (campaign-id (get campaign-id milestone))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (has-voted (default-to false (map-get? milestone-votes { milestone-id: milestone-id, voter: tx-sender })))
+    )
+    (asserts! (not has-voted) ERR_ALREADY_VOTED)
+    (asserts! (not (get is-completed milestone)) ERR_MILESTONE_COMPLETED)
+    (asserts! (> (get amount investment) u0) ERR_NOT_INVESTOR)
+    
+    (map-set milestone-votes { milestone-id: milestone-id, voter: tx-sender } true)
+    
+    (let ((new-votes (+ (get current-votes milestone) u1)))
+      (map-set milestones milestone-id
+        (merge milestone { current-votes: new-votes })
+      )
+      
+      (if (>= new-votes (get required-votes milestone))
+        (map-set milestones milestone-id
+          (merge milestone { current-votes: new-votes, is-completed: true })
+        )
+        true
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-dividend (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (claim-info (default-to { last-claim-block: u0, total-claimed: u0 } (map-get? dividend-claims { campaign-id: campaign-id, investor: tx-sender })))
+      (blocks-since-last-claim (- stacks-block-height (get last-claim-block claim-info)))
+      (dividend-amount (/ (* (get amount investment) (get dividend-rate campaign) blocks-since-last-claim) u1000000))
+    )
+    (asserts! (> dividend-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (get raised-amount campaign) (get target-amount campaign)) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? dividend-amount tx-sender tx-sender)))
+    
+    (map-set dividend-claims { campaign-id: campaign-id, investor: tx-sender }
+      {
+        last-claim-block: stacks-block-height,
+        total-claimed: (+ (get total-claimed claim-info) dividend-amount)
+      }
+    )
+    
+    (ok dividend-amount)
+  )
+)
+
+(define-public (withdraw-funds (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (withdrawal-amount (get raised-amount campaign))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active campaign) ERR_CAMPAIGN_ENDED)
+    (asserts! (>= (get raised-amount campaign) (get target-amount campaign)) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? withdrawal-amount tx-sender (get creator campaign))))
+    
+    (map-set campaigns campaign-id
+      (merge campaign { is-active: false })
+    )
+    
+    (ok withdrawal-amount)
+  )
+)
+
+(define-public (refund-investment (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (refund-amount (get amount investment))
+    )
+    (asserts! (> stacks-block-height (get end-block campaign)) ERR_CAMPAIGN_ACTIVE)
+    (asserts! (< (get raised-amount campaign) (get target-amount campaign)) ERR_INVALID_AMOUNT)
+    (asserts! (> refund-amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (as-contract (stx-transfer? refund-amount tx-sender tx-sender)))
+    
+    (map-delete investments { campaign-id: campaign-id, investor: tx-sender })
+    
+    (ok refund-amount)
+  )
+)
+
+(define-read-only (get-campaign (campaign-id uint))
+  (map-get? campaigns campaign-id)
+)
+
+(define-read-only (get-investment (campaign-id uint) (investor principal))
+  (map-get? investments { campaign-id: campaign-id, investor: investor })
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+  (map-get? milestones milestone-id)
+)
+
+(define-read-only (get-campaign-investors (campaign-id uint))
+  (map-get? campaign-investors campaign-id)
+)
+
+(define-read-only (get-user-investments (user principal))
+  (map-get? user-investments user)
+)
+
+(define-read-only (get-dividend-info (campaign-id uint) (investor principal))
+  (map-get? dividend-claims { campaign-id: campaign-id, investor: investor })
+)
+
+(define-read-only (calculate-potential-dividend (campaign-id uint) (investor principal))
+  (match (map-get? campaigns campaign-id)
+    campaign
+    (match (map-get? investments { campaign-id: campaign-id, investor: investor })
+      investment
+      (let
+        (
+          (claim-info (default-to { last-claim-block: u0, total-claimed: u0 } (map-get? dividend-claims { campaign-id: campaign-id, investor: investor })))
+          (blocks-since-last-claim (- stacks-block-height (get last-claim-block claim-info)))
+          (dividend-amount (/ (* (get amount investment) (get dividend-rate campaign) blocks-since-last-claim) u1000000))
+        )
+        (some dividend-amount)
+      )
+      none
+    )
+    none
+  )
+)
+
+(define-read-only (get-campaign-count)
+  (var-get campaign-counter)
+)
+
+(define-read-only (get-milestone-count)
+  (var-get milestone-counter)
+)
