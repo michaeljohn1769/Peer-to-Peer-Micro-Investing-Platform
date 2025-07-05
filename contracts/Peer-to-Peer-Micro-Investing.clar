@@ -10,6 +10,9 @@
 (define-constant ERR_INVALID_MILESTONE (err u108))
 (define-constant ERR_NOT_INVESTOR (err u109))
 (define-constant ERR_ALREADY_VOTED (err u110))
+(define-constant ERR_INVALID_RATING (err u111))
+(define-constant ERR_ALREADY_RATED (err u112))
+(define-constant ERR_CAMPAIGN_NOT_COMPLETED (err u113))
 
 (define-data-var campaign-counter uint u0)
 (define-data-var milestone-counter uint u0)
@@ -301,4 +304,77 @@
 
 (define-read-only (get-milestone-count)
   (var-get milestone-counter)
+)
+
+
+(define-map campaign-ratings
+  { campaign-id: uint, rater: principal }
+  { rating: uint, timestamp: uint }
+)
+
+(define-map creator-reputation
+  principal
+  { total-rating: uint, rating-count: uint, average-rating: uint }
+)
+
+(define-map campaign-rating-summary
+  uint
+  { total-rating: uint, rating-count: uint, average-rating: uint }
+)
+
+(define-public (rate-campaign (campaign-id uint) (rating uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (existing-rating (map-get? campaign-ratings { campaign-id: campaign-id, rater: tx-sender }))
+      (creator (get creator campaign))
+      (current-reputation (default-to { total-rating: u0, rating-count: u0, average-rating: u0 } (map-get? creator-reputation creator)))
+      (campaign-summary (default-to { total-rating: u0, rating-count: u0, average-rating: u0 } (map-get? campaign-rating-summary campaign-id)))
+    )
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (is-none existing-rating) ERR_ALREADY_RATED)
+    (asserts! (not (get is-active campaign)) ERR_CAMPAIGN_NOT_COMPLETED)
+    
+    (map-set campaign-ratings { campaign-id: campaign-id, rater: tx-sender }
+      { rating: rating, timestamp: stacks-block-height }
+    )
+    
+    (let
+      (
+        (new-total-rating (+ (get total-rating current-reputation) rating))
+        (new-rating-count (+ (get rating-count current-reputation) u1))
+        (new-campaign-total (+ (get total-rating campaign-summary) rating))
+        (new-campaign-count (+ (get rating-count campaign-summary) u1))
+      )
+      (map-set creator-reputation creator
+        {
+          total-rating: new-total-rating,
+          rating-count: new-rating-count,
+          average-rating: (/ new-total-rating new-rating-count)
+        }
+      )
+      (map-set campaign-rating-summary campaign-id
+        {
+          total-rating: new-campaign-total,
+          rating-count: new-campaign-count,
+          average-rating: (/ new-campaign-total new-campaign-count)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-creator-reputation (creator principal))
+  (map-get? creator-reputation creator)
+)
+
+(define-read-only (get-campaign-rating-summary (campaign-id uint))
+  (map-get? campaign-rating-summary campaign-id)
+)
+
+(define-read-only (get-user-rating (campaign-id uint) (rater principal))
+  (map-get? campaign-ratings { campaign-id: campaign-id, rater: rater })
 )
