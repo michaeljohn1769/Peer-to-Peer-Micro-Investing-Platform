@@ -14,6 +14,13 @@
 (define-constant ERR_ALREADY_RATED (err u112))
 (define-constant ERR_CAMPAIGN_NOT_COMPLETED (err u113))
 
+(define-constant ERR_INSURANCE_NOT_FOUND (err u114))
+(define-constant ERR_INSURANCE_CLAIM_DENIED (err u115))
+(define-constant ERR_INSUFFICIENT_INSURANCE_POOL (err u116))
+
+(define-data-var insurance-pool-balance uint u0)
+(define-data-var insurance-fee-rate uint u50)
+
 (define-data-var campaign-counter uint u0)
 (define-data-var milestone-counter uint u0)
 
@@ -377,4 +384,99 @@
 
 (define-read-only (get-user-rating (campaign-id uint) (rater principal))
   (map-get? campaign-ratings { campaign-id: campaign-id, rater: rater })
+)
+
+(define-map campaign-insurance
+  uint
+  { 
+    pool-contribution: uint,
+    coverage-percentage: uint,
+    claim-deadline: uint,
+    is-covered: bool
+  }
+)
+
+(define-map investor-insurance-contributions
+  { campaign-id: uint, investor: principal }
+  { contribution: uint, is-eligible: bool }
+)
+
+(define-map insurance-claims
+  { campaign-id: uint, investor: principal }
+  { claim-amount: uint, claim-block: uint, is-processed: bool }
+)
+
+(define-public (contribute-to-insurance (campaign-id uint) (contribution uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (current-pool (var-get insurance-pool-balance))
+      (coverage-amount (/ (* (get amount investment) u80) u100))
+    )
+    (asserts! (> contribution u0) ERR_INVALID_AMOUNT)
+    (asserts! (get is-active campaign) ERR_CAMPAIGN_ENDED)
+    
+    (try! (stx-transfer? contribution tx-sender (as-contract tx-sender)))
+    
+    (map-set investor-insurance-contributions { campaign-id: campaign-id, investor: tx-sender }
+      { contribution: contribution, is-eligible: true }
+    )
+    
+    (let
+      (
+        (existing-insurance (default-to { pool-contribution: u0, coverage-percentage: u0, claim-deadline: u0, is-covered: false } (map-get? campaign-insurance campaign-id)))
+      )
+      (map-set campaign-insurance campaign-id
+        {
+          pool-contribution: (+ (get pool-contribution existing-insurance) contribution),
+          coverage-percentage: u80,
+          claim-deadline: (+ (get end-block campaign) u4320),
+          is-covered: true
+        }
+      )
+    )
+    
+    (var-set insurance-pool-balance (+ current-pool contribution))
+    (ok true)
+  )
+)
+
+(define-public (claim-insurance (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (insurance-info (unwrap! (map-get? campaign-insurance campaign-id) ERR_INSURANCE_NOT_FOUND))
+      (insurance-contribution (unwrap! (map-get? investor-insurance-contributions { campaign-id: campaign-id, investor: tx-sender }) ERR_INSURANCE_NOT_FOUND))
+      (claim-amount (/ (* (get amount investment) (get coverage-percentage insurance-info)) u100))
+      (current-pool (var-get insurance-pool-balance))
+    )
+    (asserts! (get is-eligible insurance-contribution) ERR_INSURANCE_CLAIM_DENIED)
+    (asserts! (not (get is-active campaign)) ERR_CAMPAIGN_ACTIVE)
+    (asserts! (< stacks-block-height (get claim-deadline insurance-info)) ERR_CAMPAIGN_ENDED)
+    (asserts! (>= current-pool claim-amount) ERR_INSUFFICIENT_INSURANCE_POOL)
+    (asserts! (is-none (map-get? insurance-claims { campaign-id: campaign-id, investor: tx-sender })) ERR_ALREADY_VOTED)
+    
+    (try! (as-contract (stx-transfer? claim-amount tx-sender tx-sender)))
+    
+    (map-set insurance-claims { campaign-id: campaign-id, investor: tx-sender }
+      { claim-amount: claim-amount, claim-block: stacks-block-height, is-processed: true }
+    )
+    
+    (var-set insurance-pool-balance (- current-pool claim-amount))
+    (ok claim-amount)
+  )
+)
+
+(define-read-only (get-insurance-info (campaign-id uint))
+  (map-get? campaign-insurance campaign-id)
+)
+
+(define-read-only (get-insurance-pool-balance)
+  (var-get insurance-pool-balance)
+)
+
+(define-read-only (get-investor-insurance (campaign-id uint) (investor principal))
+  (map-get? investor-insurance-contributions { campaign-id: campaign-id, investor: investor })
 )
