@@ -480,3 +480,99 @@
 (define-read-only (get-investor-insurance (campaign-id uint) (investor principal))
   (map-get? investor-insurance-contributions { campaign-id: campaign-id, investor: investor })
 )
+
+(define-map campaign-performance
+  uint
+  {
+    success-score: uint,
+    funding-efficiency: uint,
+    completion-time: uint,
+    investor-count: uint
+  }
+)
+
+(define-map creator-leaderboard
+  principal
+  {
+    total-score: uint,
+    campaign-count: uint,
+    success-rate: uint,
+    rank-points: uint
+  }
+)
+
+(define-map performance-rankings
+  uint
+  principal
+)
+
+(define-data-var leaderboard-size uint u0)
+
+(define-public (update-campaign-performance (campaign-id uint))
+  (let
+    (
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (investors (default-to (list) (map-get? campaign-investors campaign-id)))
+      (rating-summary (default-to { total-rating: u0, rating-count: u0, average-rating: u0 } (map-get? campaign-rating-summary campaign-id)))
+      (creator (get creator campaign))
+      (funding-rate (/ (* (get raised-amount campaign) u100) (get target-amount campaign)))
+      (completion-blocks (- stacks-block-height (- (get end-block campaign) u4320)))
+      (investor-count (len investors))
+      (base-score (* funding-rate (get average-rating rating-summary)))
+      (efficiency-bonus (if (> funding-rate u100) u20 u0))
+      (success-score (+ base-score efficiency-bonus))
+    )
+    (asserts! (not (get is-active campaign)) ERR_CAMPAIGN_ACTIVE)
+    
+    (map-set campaign-performance campaign-id
+      {
+        success-score: success-score,
+        funding-efficiency: funding-rate,
+        completion-time: completion-blocks,
+        investor-count: investor-count
+      }
+    )
+    
+    (let
+      (
+        (creator-stats (default-to { total-score: u0, campaign-count: u0, success-rate: u0, rank-points: u0 } (map-get? creator-leaderboard creator)))
+        (new-total-score (+ (get total-score creator-stats) success-score))
+        (new-campaign-count (+ (get campaign-count creator-stats) u1))
+        (new-success-rate (/ (* (get success-rate creator-stats) (get campaign-count creator-stats)) new-campaign-count))
+        (rank-points (+ new-total-score (* new-success-rate u5)))
+      )
+      (map-set creator-leaderboard creator
+        {
+          total-score: new-total-score,
+          campaign-count: new-campaign-count,
+          success-rate: new-success-rate,
+          rank-points: rank-points
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-campaign-performance (campaign-id uint))
+  (map-get? campaign-performance campaign-id)
+)
+
+(define-read-only (get-creator-stats (creator principal))
+  (map-get? creator-leaderboard creator)
+)
+
+(define-read-only (get-top-performers (limit uint))
+  (let
+    (
+      (total-creators (var-get leaderboard-size))
+      (result-limit (if (> limit total-creators) total-creators limit))
+    )
+    (map get-creator-from-rank (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))
+  )
+)
+
+(define-read-only (get-creator-from-rank (rank uint))
+  (map-get? performance-rankings rank)
+)
