@@ -18,6 +18,10 @@
 (define-constant ERR_INSURANCE_CLAIM_DENIED (err u115))
 (define-constant ERR_INSUFFICIENT_INSURANCE_POOL (err u116))
 
+(define-constant ERR_NO_STREAK (err u117))
+(define-constant ERR_REWARD_CLAIMED (err u118))
+(define-constant ERR_STREAK_BROKEN (err u119))
+
 (define-data-var insurance-pool-balance uint u0)
 (define-data-var insurance-fee-rate uint u50)
 
@@ -575,4 +579,79 @@
 
 (define-read-only (get-creator-from-rank (rank uint))
   (map-get? performance-rankings rank)
+)
+
+(define-map investor-streaks
+  principal
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    last-investment-block: uint,
+    total-investments: uint,
+    streak-level: uint
+  }
+)
+
+(define-map streak-rewards
+  { investor: principal, level: uint }
+  { multiplier: uint, bonus-claimed: bool, unlock-block: uint }
+)
+
+(define-public (update-streak (campaign-id uint))
+  (let
+    (
+      (investment (unwrap! (map-get? investments { campaign-id: campaign-id, investor: tx-sender }) ERR_NOT_INVESTOR))
+      (streak-data (default-to { current-streak: u0, longest-streak: u0, last-investment-block: u0, total-investments: u0, streak-level: u0 } (map-get? investor-streaks tx-sender)))
+      (blocks-since-last (- stacks-block-height (get last-investment-block streak-data)))
+      (is-streak-active (< blocks-since-last u4320))
+      (new-streak (if (and is-streak-active (> (get current-streak streak-data) u0)) (+ (get current-streak streak-data) u1) u1))
+      (new-longest (if (> new-streak (get longest-streak streak-data)) new-streak (get longest-streak streak-data)))
+      (new-level (/ new-streak u5))
+    )
+    (map-set investor-streaks tx-sender
+      {
+        current-streak: new-streak,
+        longest-streak: new-longest,
+        last-investment-block: stacks-block-height,
+        total-investments: (+ (get total-investments streak-data) u1),
+        streak-level: new-level
+      }
+    )
+    
+    (if (> new-level (get streak-level streak-data))
+      (map-set streak-rewards { investor: tx-sender, level: new-level }
+        {
+          multiplier: (+ u100 (* new-level u10)),
+          bonus-claimed: false,
+          unlock-block: stacks-block-height
+        }
+      )
+      true
+    )
+    (ok new-streak)
+  )
+)
+
+(define-public (claim-streak-reward (level uint))
+  (let
+    (
+      (reward-data (unwrap! (map-get? streak-rewards { investor: tx-sender, level: level }) ERR_NO_STREAK))
+      (streak-info (unwrap! (map-get? investor-streaks tx-sender) ERR_NO_STREAK))
+    )
+    (asserts! (not (get bonus-claimed reward-data)) ERR_REWARD_CLAIMED)
+    (asserts! (>= (get streak-level streak-info) level) ERR_NO_STREAK)
+    
+    (map-set streak-rewards { investor: tx-sender, level: level }
+      (merge reward-data { bonus-claimed: true })
+    )
+    (ok (get multiplier reward-data))
+  )
+)
+
+(define-read-only (get-investor-streak (investor principal))
+  (map-get? investor-streaks investor)
+)
+
+(define-read-only (get-streak-reward (investor principal) (level uint))
+  (map-get? streak-rewards { investor: investor, level: level })
 )
