@@ -22,6 +22,9 @@
 (define-constant ERR_REWARD_CLAIMED (err u118))
 (define-constant ERR_STREAK_BROKEN (err u119))
 
+(define-constant ERR_REWARD_POOL_NOT_FOUND (err u120))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u121))
+
 (define-data-var insurance-pool-balance uint u0)
 (define-data-var insurance-fee-rate uint u50)
 
@@ -654,4 +657,83 @@
 
 (define-read-only (get-streak-reward (investor principal) (level uint))
   (map-get? streak-rewards { investor: investor, level: level })
+)
+
+(define-map milestone-reward-pools
+  uint
+  {
+    total-pool: uint,
+    contributor-count: uint,
+    is-claimed: bool,
+    claim-block: uint
+  }
+)
+
+(define-map pool-contributions
+  { milestone-id: uint, contributor: principal }
+  uint
+)
+
+(define-public (contribute-to-milestone-pool (milestone-id uint) (amount uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+      (campaign-id (get campaign-id milestone))
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (current-pool (default-to { total-pool: u0, contributor-count: u0, is-claimed: false, claim-block: u0 } (map-get? milestone-reward-pools milestone-id)))
+      (existing-contribution (default-to u0 (map-get? pool-contributions { milestone-id: milestone-id, contributor: tx-sender })))
+    )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (get is-active campaign) ERR_CAMPAIGN_ENDED)
+    (asserts! (not (get is-completed milestone)) ERR_MILESTONE_COMPLETED)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set pool-contributions { milestone-id: milestone-id, contributor: tx-sender }
+      (+ existing-contribution amount)
+    )
+    
+    (map-set milestone-reward-pools milestone-id
+      {
+        total-pool: (+ (get total-pool current-pool) amount),
+        contributor-count: (if (is-eq existing-contribution u0) (+ (get contributor-count current-pool) u1) (get contributor-count current-pool)),
+        is-claimed: false,
+        claim-block: u0
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-milestone-reward (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+      (campaign-id (get campaign-id milestone))
+      (campaign (unwrap! (map-get? campaigns campaign-id) ERR_CAMPAIGN_NOT_FOUND))
+      (pool-data (unwrap! (map-get? milestone-reward-pools milestone-id) ERR_REWARD_POOL_NOT_FOUND))
+      (reward-amount (get total-pool pool-data))
+    )
+    (asserts! (is-eq tx-sender (get creator campaign)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-completed milestone) ERR_INVALID_MILESTONE)
+    (asserts! (not (get is-claimed pool-data)) ERR_REWARD_ALREADY_CLAIMED)
+    (asserts! (> reward-amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender (get creator campaign))))
+    
+    (map-set milestone-reward-pools milestone-id
+      (merge pool-data { is-claimed: true, claim-block: stacks-block-height })
+    )
+    
+    (ok reward-amount)
+  )
+)
+
+(define-read-only (get-milestone-pool (milestone-id uint))
+  (map-get? milestone-reward-pools milestone-id)
+)
+
+(define-read-only (get-pool-contribution (milestone-id uint) (contributor principal))
+  (map-get? pool-contributions { milestone-id: milestone-id, contributor: contributor })
 )
